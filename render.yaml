@@ -19,5 +19,3 @@ services:
         generateValue: true
       - key: ADMIN_EMAIL
         value: admin@ketndigital.com
-      - key: ADMIN_INITIAL_PASSWORD
-        sync: false
