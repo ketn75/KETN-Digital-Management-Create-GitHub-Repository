@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: ketn-digital-management
+    runtime: python
+    plan: starter
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 2 --threads 4 --timeout 60 wsgi:app
+    healthCheckPath: /health
+    autoDeploy: true
+    disk:
+      name: ketn-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: KETN_DATA_DIR
+        value: /var/data
+      - key: KETN_SECRET_KEY
+        generateValue: true
+      - key: ADMIN_EMAIL
+        value: admin@ketndigital.com
+      - key: ADMIN_INITIAL_PASSWORD
+        sync: false
