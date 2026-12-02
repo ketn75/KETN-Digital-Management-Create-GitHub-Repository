@@ -55,10 +55,11 @@ def init_db():
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     """)
     if not c.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
-        admin_email = os.environ.get("ADMIN_EMAIL", "admin@ketndigital.com").strip().lower()
-        admin_password = os.environ.get("ADMIN_INITIAL_PASSWORD", "ChangeMe2026!")
-        c.execute("INSERT INTO users(name,email,password,role) VALUES(?,?,?,'admin')",
-                  ("KETN Administrator", admin_email, password_hash(admin_password)))
+        admin_password = os.environ.get("ADMIN_INITIAL_PASSWORD", "").strip()
+        if admin_password:
+            admin_email = os.environ.get("ADMIN_EMAIL", "admin@ketndigital.com").strip().lower()
+            c.execute("INSERT INTO users(name,email,password,role) VALUES(?,?,?,'admin')",
+                      ("KETN Administrator", admin_email, password_hash(admin_password)))
     if not c.execute("SELECT 1 FROM services LIMIT 1").fetchone():
         services = [
             ("Graphic Design","Creative","Posters, flyers, banners and social media artwork",1500),
