@@ -1,0 +1,375 @@
+import os, sqlite3, secrets, hashlib, hmac
+from datetime import datetime
+from functools import wraps
+from flask import Flask, request, redirect, url_for, session, flash, render_template_string, send_from_directory, abort
+from werkzeug.utils import secure_filename
+
+ROOT = os.path.dirname(__file__)
+DATA = os.environ.get("KETN_DATA_DIR", ROOT)
+os.makedirs(DATA, exist_ok=True)
+UPLOADS = os.path.join(DATA, "uploads")
+os.makedirs(UPLOADS, exist_ok=True)
+DB = os.path.join(DATA, "ketn.db")
+app = Flask(__name__)
+app.secret_key = os.environ.get("KETN_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(MAX_CONTENT_LENGTH=20*1024*1024, SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=os.environ.get("RENDER") == "true")
+ALLOWED = {"png", "jpg", "jpeg", "webp", "gif", "pdf", "doc", "docx", "zip", "mp4"}
+
+def db():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    return c
+
+def rows(sql, args=()):
+    c = db()
+    result = c.execute(sql, args).fetchall()
+    c.close()
+    return result
+
+def password_hash(value):
+    salt = secrets.token_hex(16)
+    value_hash = hashlib.pbkdf2_hmac("sha256", value.encode(), salt.encode(), 250000).hex()
+    return salt + "$" + value_hash
+
+def password_check(value, stored):
+    try:
+        salt, expected = stored.split("$", 1)
+        actual = hashlib.pbkdf2_hmac("sha256", value.encode(), salt.encode(), 250000).hex()
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+def init_db():
+    c = db()
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'client', created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS services(id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT, description TEXT, price REAL DEFAULT 0, active INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS portfolio(id INTEGER PRIMARY KEY, title TEXT NOT NULL, category TEXT, description TEXT, image TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS inquiries(id INTEGER PRIMARY KEY, name TEXT, email TEXT, phone TEXT, service TEXT, message TEXT, status TEXT DEFAULT 'New', created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, client_id INTEGER, title TEXT NOT NULL, service TEXT, description TEXT, status TEXT DEFAULT 'Planning', progress INTEGER DEFAULT 0, due_date TEXT);
+    CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY, client_id INTEGER, title TEXT, amount REAL DEFAULT 0, status TEXT DEFAULT 'Draft', notes TEXT);
+    CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY, client_id INTEGER, title TEXT, amount REAL DEFAULT 0, status TEXT DEFAULT 'Unpaid', due_date TEXT, notes TEXT);
+    CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, client_id INTEGER, project_id INTEGER, filename TEXT, original TEXT, description TEXT);
+    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+    """)
+    if not c.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
+        admin_email = os.environ.get("ADMIN_EMAIL", "admin@ketndigital.com").strip().lower()
+        admin_password = os.environ.get("ADMIN_INITIAL_PASSWORD", "ChangeMe2026!")
+        c.execute("INSERT INTO users(name,email,password,role) VALUES(?,?,?,'admin')",
+                  ("KETN Administrator", admin_email, password_hash(admin_password)))
+    if not c.execute("SELECT 1 FROM services LIMIT 1").fetchone():
+        services = [
+            ("Graphic Design","Creative","Posters, flyers, banners and social media artwork",1500),
+            ("Branding & Identity","Creative","Logos, brand identity and company profiles",5000),
+            ("Website Development","Web","Business websites, ecommerce and landing pages",15000),
+            ("System Development","Software","Custom management systems and dashboards",25000),
+            ("Digital Marketing","Marketing","Campaigns and social media content",5000),
+            ("IT Solutions","Technology","Technical support and digital consulting",2000),
+            ("Video & Multimedia","Media","Promotional videos and motion graphics",5000)]
+        c.executemany("INSERT INTO services(name,category,description,price) VALUES(?,?,?,?)", services)
+    c.execute("INSERT OR IGNORE INTO settings VALUES('company_name','KETN DIGITAL MANAGEMENT')")
+    c.execute("INSERT OR IGNORE INTO settings VALUES('tagline','Creative. Digital. Intelligent.')")
+    c.commit()
+    c.close()
+
+init_db()
+
+def current_user():
+    if not session.get("uid"):
+        return None
+    return rows("SELECT id,name,email,role FROM users WHERE id=?", (session["uid"],))[0]
+
+def require_login(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not session.get("uid"):
+            return redirect(url_for("login"))
+        return fn(*args, **kwargs)
+    return wrapped
+
+def require_admin(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not session.get("uid"):
+            return redirect(url_for("login"))
+        if session.get("role") != "admin":
+            abort(403)
+        return fn(*args, **kwargs)
+    return wrapped
+
+SHELL = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{title}} | KETN Digital Management</title><link rel="stylesheet" href="{{url_for('static',filename='style.css')}}"></head><body>
+<nav><a class="brand" href="/">KETN <small>DIGITAL MANAGEMENT</small></a><div class="links"><a href="/services">Services</a><a href="/portfolio">Portfolio</a><a href="/contact">Contact</a>{% if me %}<a href="/dashboard">Dashboard</a><a href="/logout">Logout</a>{% else %}<a href="/login">Login</a><a class="btn small" href="/register">Client portal</a>{% endif %}</div></nav>
+{% for cat,msg in get_flashed_messages(with_categories=true) %}<p class="flash {{cat}}">{{msg}}</p>{% endfor %}<main>{{body|safe}}</main><footer><b>KETN DIGITAL MANAGEMENT</b><span>Creative. Digital. Intelligent. · © {{year}}</span></footer></body></html>"""
+
+def page(title, body, **context):
+    body_html = render_template_string(body, me=current_user(), **context)
+    return render_template_string(SHELL, title=title, body=body_html, me=current_user(), year=datetime.now().year)
+
+@app.get("/health")
+def health():
+    return {"status":"ok","service":"KETN Digital Management"}, 200
+
+@app.get("/uploads/<path:name>")
+def public_upload(name):
+    # Only portfolio images are public; client deliverables remain behind authenticated downloads.
+    if not rows("SELECT 1 FROM portfolio WHERE image=?", (name,)):
+        abort(404)
+    return send_from_directory(UPLOADS, name)
+
+@app.get("/")
+def home():
+    return page("Home", """<section class="hero"><p class="eyebrow">CREATIVE • DIGITAL • INTELLIGENT</p><h1>We build brands, <em>websites</em> & digital systems.</h1><p>Creative design and technology solutions that help businesses grow, connect and stand out.</p><a class="btn" href="/contact">Start a project ↗</a></section>
+    <section><h2>What we do</h2><div class="grid">{% for s in services %}<article><small>{{s.category}}</small><h3>{{s.name}}</h3><p>{{s.description}}</p><b>From KSh {{'{:,.0f}'.format(s.price)}}</b></article>{% endfor %}</div><p><a href="/services">Explore all services →</a></p></section>
+    <section><h2>Selected work</h2><div class="grid">{% for w in works %}<article>{% if w.image %}<img src="/uploads/{{w.image}}">{% endif %}<h3>{{w.title}}</h3><p>{{w.category}}</p></article>{% else %}<p>Our portfolio is being updated. Check back soon.</p>{% endfor %}</div></section>
+    <section class="cta"><h2>Have a project in mind?</h2><a class="btn" href="/contact">Let's talk</a></section>""",
+    services=rows("SELECT * FROM services WHERE active=1 ORDER BY id LIMIT 6"),
+    works=rows("SELECT * FROM portfolio ORDER BY id DESC LIMIT 6"))
+
+@app.get("/services")
+def services():
+    return page("Services", """<section><h1>Our services</h1><p>End-to-end creative and technology solutions.</p><div class="grid">{% for s in services %}<article><small>{{s.category}}</small><h2>{{s.name}}</h2><p>{{s.description}}</p><b>From KSh {{'{:,.0f}'.format(s.price)}}</b><p><a href="/contact">Request this service →</a></p></article>{% endfor %}</div></section>""",
+                services=rows("SELECT * FROM services WHERE active=1 ORDER BY id"))
+
+@app.get("/portfolio")
+def portfolio():
+    return page("Portfolio", """<section><h1>Our portfolio</h1><div class="grid">{% for w in works %}<article>{% if w.image %}<img src="/uploads/{{w.image}}">{% endif %}<small>{{w.category}}</small><h2>{{w.title}}</h2><p>{{w.description}}</p></article>{% else %}<p>Portfolio projects will appear here soon.</p>{% endfor %}</div></section>""",
+                works=rows("SELECT * FROM portfolio ORDER BY id DESC"))
+
+@app.route("/contact", methods=["GET","POST"])
+def contact():
+    if request.method == "POST":
+        f = request.form
+        c = db()
+        c.execute("INSERT INTO inquiries(name,email,phone,service,message) VALUES(?,?,?,?,?)",
+                  (f.get("name"),f.get("email"),f.get("phone"),f.get("service"),f.get("message")))
+        c.commit(); c.close()
+        flash("Thank you. Your inquiry has been received.", "success")
+        return redirect("/contact")
+    return page("Contact", """<section class="narrow"><h1>Let's create something great.</h1><p>Tell us what you need and our team will get back to you.</p><form method="post"><label>Your name<input name="name" required></label><label>Email<input name="email" type="email" required></label><label>Phone / WhatsApp<input name="phone"></label><label>Service<select name="service"><option>General enquiry</option>{% for s in services %}<option>{{s.name}}</option>{% endfor %}</select></label><label>Project details<textarea name="message" rows="5" required></textarea></label><button class="btn">Send inquiry</button></form></section>""",
+                services=rows("SELECT name FROM services WHERE active=1"))
+
+@app.route("/register", methods=["GET","POST"])
+def register():
+    if request.method == "POST":
+        f=request.form; pw=f.get("password","")
+        if len(pw)<10:
+            flash("Use a password with at least 10 characters.", "error")
+        else:
+            try:
+                c=db()
+                c.execute("INSERT INTO users(name,email,password,role) VALUES(?,?,?,'client')",
+                          (f.get("name","").strip(),f.get("email","").strip().lower(),password_hash(pw)))
+                c.commit(); c.close()
+                flash("Account created. Please sign in.", "success")
+                return redirect("/login")
+            except sqlite3.IntegrityError:
+                flash("That email address is already registered.", "error")
+    return page("Create account", """<section class="narrow"><h1>Create your client account</h1><form method="post"><label>Full name<input name="name" required></label><label>Email<input name="email" type="email" required></label><label>Password<input name="password" type="password" minlength="10" required></label><button class="btn">Create account</button></form></section>""")
+
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method == "POST":
+        u=rows("SELECT * FROM users WHERE email=?", (request.form.get("email","").strip().lower(),))
+        if u and password_check(request.form.get("password",""),u[0]["password"]):
+            session.clear()
+            session.update(uid=u[0]["id"],name=u[0]["name"],role=u[0]["role"])
+            return redirect("/dashboard")
+        flash("Invalid email or password.", "error")
+    return page("Login", """<section class="narrow"><h1>Welcome back</h1><form method="post"><label>Email<input name="email" type="email" required></label><label>Password<input name="password" type="password" required></label><button class="btn">Sign in</button></form></section>""")
+
+@app.get("/logout")
+def logout():
+    session.clear()
+    return redirect("/")
+
+@app.get("/dashboard")
+@require_login
+def dashboard():
+    if session["role"] == "admin":
+        return redirect("/admin")
+    uid=session["uid"]
+    return page("Client portal", """<section><h1>Welcome, {{name}}</h1><p>Your projects, quotations, invoices and delivered files.</p><div class="grid">
+    <article><h2>Projects</h2>{% for p in projects %}<p><b>{{p.title}}</b> · {{p.status}} · {{p.progress}}%</p>{% else %}<p>No projects assigned yet.</p>{% endfor %}</article>
+    <article><h2>Quotes</h2>{% for q in quotes %}<p>{{q.title}} · KSh {{'{:,.2f}'.format(q.amount)}} · {{q.status}}</p>{% else %}<p>No quotations yet.</p>{% endfor %}</article>
+    <article><h2>Invoices</h2>{% for i in invoices %}<p>{{i.title}} · KSh {{'{:,.2f}'.format(i.amount)}} · {{i.status}}</p>{% else %}<p>No invoices yet.</p>{% endfor %}</article>
+    <article><h2>Files</h2>{% for f in files %}<p><a href="/files/{{f.id}}">{{f.original}}</a> — {{f.description}}</p>{% else %}<p>No delivered files yet.</p>{% endfor %}</article></div></section>""",
+    name=session["name"], projects=rows("SELECT * FROM projects WHERE client_id=?",(uid,)),
+    quotes=rows("SELECT * FROM quotes WHERE client_id=?",(uid,)),
+    invoices=rows("SELECT * FROM invoices WHERE client_id=?",(uid,)),
+    files=rows("SELECT * FROM files WHERE client_id=?",(uid,)))
+
+@app.get("/admin")
+@require_admin
+def admin_home():
+    stats=[("Clients",rows("SELECT count(*) n FROM users WHERE role='client'")[0]["n"]),
+           ("Projects",rows("SELECT count(*) n FROM projects")[0]["n"]),
+           ("New inquiries",rows("SELECT count(*) n FROM inquiries WHERE status='New'")[0]["n"]),
+           ("Unpaid invoices",rows("SELECT count(*) n FROM invoices WHERE status='Unpaid'")[0]["n"])]
+    links=[("Clients","/admin/clients"),("Projects","/admin/projects"),("Quotes","/admin/quotes"),
+           ("Invoices","/admin/invoices"),("Inquiries","/admin/inquiries"),("Services","/admin/services"),
+           ("Portfolio","/admin/portfolio"),("Files","/admin/files"),("Company settings","/admin/settings")]
+    return page("Admin dashboard", """<section><h1>Management dashboard</h1><div class="stats">{% for label,n in stats %}<article><small>{{label}}</small><h2>{{n}}</h2></article>{% endfor %}</div><div class="grid">{% for label,path in links %}<article><h2>{{label}}</h2><a href="{{path}}">Manage {{label.lower()}} →</a></article>{% endfor %}</div><p>Signed in as {{me.name}}</p></section>""",stats=stats,links=links)
+
+@app.get("/admin/clients")
+@require_admin
+def admin_clients():
+    return page("Clients", """<section><h1>Clients</h1><form method="post" action="/admin/clients/add"><input name="name" placeholder="Name" required><input name="email" type="email" placeholder="Email" required><input name="password" type="password" placeholder="Temporary password (10+ chars)" required><button class="btn">Add client</button></form><div class="tablewrap"><table><tr><th>Name</th><th>Email</th><th>Created</th></tr>{% for r in clients %}<tr><td>{{r.name}}</td><td>{{r.email}}</td><td>{{r.created}}</td></tr>{% else %}<tr><td colspan="3">No clients yet.</td></tr>{% endfor %}</table></div><p><a href="/admin">← Dashboard</a></p></section>""",clients=rows("SELECT name,email,created FROM users WHERE role='client' ORDER BY id DESC"))
+
+@app.post("/admin/clients/add")
+@require_admin
+def add_client():
+    f=request.form; pw=f.get("password","")
+    if len(pw)<10:
+        flash("Temporary password must be at least 10 characters.","error")
+    else:
+        try:
+            c=db(); c.execute("INSERT INTO users(name,email,password,role) VALUES(?,?,?,'client')",
+                              (f.get("name"),f.get("email","").lower(),password_hash(pw))); c.commit(); c.close()
+            flash("Client account created.","success")
+        except sqlite3.IntegrityError:
+            flash("That email is already registered.","error")
+    return redirect("/admin/clients")
+
+@app.route("/admin/projects", methods=["GET","POST"])
+@require_admin
+def admin_projects():
+    clients=rows("SELECT id,name FROM users WHERE role='client' ORDER BY name")
+    if request.method=="POST":
+        f=request.form; c=db()
+        c.execute("INSERT INTO projects(client_id,title,service,description,due_date) VALUES(?,?,?,?,?)",
+                  (f.get("client_id") or None,f.get("title"),f.get("service"),f.get("description"),f.get("due_date") or None))
+        c.commit(); c.close(); flash("Project created.","success")
+        return redirect("/admin/projects")
+    return page("Projects", """<section><h1>Projects</h1><form method="post"><select name="client_id"><option value="">Unassigned client</option>{% for c in clients %}<option value="{{c.id}}">{{c.name}}</option>{% endfor %}</select><input name="title" placeholder="Project title" required><input name="service" placeholder="Service"><input name="description" placeholder="Description"><input name="due_date" type="date"><button class="btn">Create project</button></form><div class="tablewrap"><table><tr><th>Project</th><th>Client</th><th>Status</th><th>Progress</th><th>Due</th><th>Update</th></tr>{% for p in projects %}<tr><td>{{p.title}}</td><td>{{p.client or 'Unassigned'}}</td><td>{{p.status}}</td><td>{{p.progress}}%</td><td>{{p.due_date or ''}}</td><td><form method="post" action="/admin/projects/{{p.id}}/update"><select name="status">{% for s in ['Planning','In Progress','Review','Completed','On Hold'] %}<option {% if p.status==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select><input name="progress" type="number" min="0" max="100" value="{{p.progress}}"><button>Save</button></form></td></tr>{% else %}<tr><td colspan="6">No projects yet.</td></tr>{% endfor %}</table></div></section>""",
+    clients=clients,projects=rows("SELECT p.*,u.name client FROM projects p LEFT JOIN users u ON p.client_id=u.id ORDER BY p.id DESC"))
+
+@app.post("/admin/projects/<int:pid>/update")
+@require_admin
+def update_project(pid):
+    f=request.form
+    try: progress=max(0,min(100,int(f.get("progress",0))))
+    except ValueError: progress=0
+    c=db(); c.execute("UPDATE projects SET status=?,progress=? WHERE id=?",(f.get("status"),progress,pid)); c.commit(); c.close()
+    return redirect("/admin/projects")
+
+@app.route("/admin/quotes",methods=["GET","POST"])
+@require_admin
+def admin_quotes():
+    clients=rows("SELECT id,name FROM users WHERE role='client'")
+    if request.method=="POST":
+        f=request.form; c=db()
+        c.execute("INSERT INTO quotes(client_id,title,amount,status,notes) VALUES(?,?,?,?,?)",
+                  (f.get("client_id"),f.get("title"),float(f.get("amount",0)),f.get("status","Draft"),f.get("notes")))
+        c.commit(); c.close(); return redirect("/admin/quotes")
+    return page("Quotes", """<section><h1>Quotations</h1><form method="post"><select name="client_id" required>{% for c in clients %}<option value="{{c.id}}">{{c.name}}</option>{% endfor %}</select><input name="title" placeholder="Quote title" required><input name="amount" type="number" min="0" step=".01" placeholder="Amount KSh" required><select name="status"><option>Draft</option><option>Sent</option><option>Accepted</option><option>Declined</option></select><input name="notes" placeholder="Notes"><button class="btn">Create quote</button></form><div class="tablewrap"><table><tr><th>Client</th><th>Title</th><th>Amount KSh</th><th>Status</th></tr>{% for r in data %}<tr><td>{{r.client}}</td><td>{{r.title}}</td><td>{{'{:,.2f}'.format(r.amount)}}</td><td>{{r.status}}</td></tr>{% endfor %}</table></div></section>""",
+    clients=clients,data=rows("SELECT q.*,u.name client FROM quotes q LEFT JOIN users u ON q.client_id=u.id ORDER BY q.id DESC"))
+
+@app.route("/admin/invoices",methods=["GET","POST"])
+@require_admin
+def admin_invoices():
+    clients=rows("SELECT id,name FROM users WHERE role='client'")
+    if request.method=="POST":
+        f=request.form; c=db()
+        c.execute("INSERT INTO invoices(client_id,title,amount,status,due_date,notes) VALUES(?,?,?,?,?,?)",
+                  (f.get("client_id"),f.get("title"),float(f.get("amount",0)),f.get("status","Unpaid"),f.get("due_date") or None,f.get("notes")))
+        c.commit(); c.close(); return redirect("/admin/invoices")
+    return page("Invoices", """<section><h1>Invoices</h1><form method="post"><select name="client_id" required>{% for c in clients %}<option value="{{c.id}}">{{c.name}}</option>{% endfor %}</select><input name="title" placeholder="Invoice title" required><input name="amount" type="number" min="0" step=".01" placeholder="Amount KSh" required><select name="status"><option>Unpaid</option><option>Paid</option><option>Overdue</option></select><input name="due_date" type="date"><input name="notes" placeholder="Notes"><button class="btn">Create invoice</button></form><div class="tablewrap"><table><tr><th>Client</th><th>Title</th><th>Amount KSh</th><th>Status</th><th>Due</th></tr>{% for r in data %}<tr><td>{{r.client}}</td><td>{{r.title}}</td><td>{{'{:,.2f}'.format(r.amount)}}</td><td>{{r.status}}</td><td>{{r.due_date}}</td></tr>{% endfor %}</table></div></section>""",
+    clients=clients,data=rows("SELECT i.*,u.name client FROM invoices i LEFT JOIN users u ON i.client_id=u.id ORDER BY i.id DESC"))
+
+@app.route("/admin/inquiries",methods=["GET","POST"])
+@require_admin
+def admin_inquiries():
+    if request.method=="POST":
+        c=db(); c.execute("UPDATE inquiries SET status=? WHERE id=?",(request.form.get("status"),request.form.get("id"))); c.commit(); c.close()
+        return redirect("/admin/inquiries")
+    return page("Inquiries", """<section><h1>Customer inquiries</h1><div class="tablewrap"><table><tr><th>Name</th><th>Contact</th><th>Service</th><th>Message</th><th>Status</th><th>Update</th></tr>{% for r in data %}<tr><td>{{r.name}}</td><td>{{r.email}}<br>{{r.phone}}</td><td>{{r.service}}</td><td>{{r.message}}</td><td>{{r.status}}</td><td><form method="post"><input type="hidden" name="id" value="{{r.id}}"><select name="status">{% for s in ['New','Contacted','In Progress','Closed'] %}<option {% if r.status==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select><button>Save</button></form></td></tr>{% else %}<tr><td colspan="6">No inquiries yet.</td></tr>{% endfor %}</table></div></section>""",data=rows("SELECT * FROM inquiries ORDER BY id DESC"))
+
+@app.route("/admin/services",methods=["GET","POST"])
+@require_admin
+def admin_services():
+    if request.method=="POST":
+        f=request.form; c=db()
+        c.execute("INSERT INTO services(name,category,description,price) VALUES(?,?,?,?)",
+                  (f.get("name"),f.get("category"),f.get("description"),float(f.get("price",0))))
+        c.commit(); c.close(); return redirect("/admin/services")
+    return page("Services", """<section><h1>Services</h1><form method="post"><input name="name" placeholder="Service name" required><input name="category" placeholder="Category"><input name="description" placeholder="Description"><input name="price" type="number" min="0" step=".01" placeholder="Starting price"><button class="btn">Add service</button></form><div class="grid">{% for s in services %}<article><h3>{{s.name}}</h3><p>{{s.description}}</p><b>KSh {{s.price}}</b><p>Status: {{'Active' if s.active else 'Hidden'}}</p><form method="post" action="/admin/services/{{s.id}}/toggle"><button>{{'Deactivate' if s.active else 'Activate'}}</button></form></article>{% endfor %}</div></section>""",services=rows("SELECT * FROM services ORDER BY id"))
+
+@app.post("/admin/services/<int:sid>/toggle")
+@require_admin
+def service_toggle(sid):
+    c=db(); c.execute("UPDATE services SET active=1-active WHERE id=?",(sid,)); c.commit(); c.close()
+    return redirect("/admin/services")
+
+@app.route("/admin/portfolio",methods=["GET","POST"])
+@require_admin
+def admin_portfolio():
+    if request.method=="POST":
+        f=request.form; upload=request.files.get("image"); image=""
+        if upload and upload.filename:
+            ext=upload.filename.rsplit(".",1)[-1].lower()
+            if ext not in ALLOWED:
+                flash("Unsupported image file type.","error"); return redirect("/admin/portfolio")
+            image=secrets.token_hex(12)+"."+ext
+            upload.save(os.path.join(UPLOADS,image))
+        c=db(); c.execute("INSERT INTO portfolio(title,category,description,image) VALUES(?,?,?,?)",
+                          (f.get("title"),f.get("category"),f.get("description"),image)); c.commit(); c.close()
+        return redirect("/admin/portfolio")
+    return page("Portfolio", """<section><h1>Portfolio manager</h1><form method="post" enctype="multipart/form-data"><input name="title" placeholder="Project title" required><input name="category" placeholder="Category"><input name="description" placeholder="Description"><input type="file" name="image"><button class="btn">Add portfolio item</button></form><div class="grid">{% for w in works %}<article>{% if w.image %}<img src="/uploads/{{w.image}}">{% endif %}<h3>{{w.title}}</h3><p>{{w.category}}</p><form method="post" action="/admin/portfolio/{{w.id}}/delete"><button>Delete</button></form></article>{% endfor %}</div></section>""",works=rows("SELECT * FROM portfolio ORDER BY id DESC"))
+
+@app.post("/admin/portfolio/<int:wid>/delete")
+@require_admin
+def portfolio_delete(wid):
+    c=db(); item=c.execute("SELECT image FROM portfolio WHERE id=?",(wid,)).fetchone()
+    c.execute("DELETE FROM portfolio WHERE id=?",(wid,)); c.commit(); c.close()
+    if item and item["image"]:
+        try: os.remove(os.path.join(UPLOADS,item["image"]))
+        except OSError: pass
+    return redirect("/admin/portfolio")
+
+@app.route("/admin/files",methods=["GET","POST"])
+@require_admin
+def admin_files():
+    if request.method=="POST":
+        f=request.files.get("file"); client_id=request.form.get("client_id"); project_id=request.form.get("project_id") or None
+        if not f or not f.filename or f.filename.rsplit(".",1)[-1].lower() not in ALLOWED:
+            flash("File type not allowed.","error"); return redirect("/admin/files")
+        original=secure_filename(f.filename)
+        filename=secrets.token_hex(12)+"_"+original
+        f.save(os.path.join(UPLOADS,filename))
+        c=db(); c.execute("INSERT INTO files(client_id,project_id,filename,original,description) VALUES(?,?,?,?,?)",
+                          (client_id,project_id,filename,original,request.form.get("description"))); c.commit(); c.close()
+        flash("File uploaded to client portal.","success")
+        return redirect("/admin/files")
+    return page("Client files", """<section><h1>Client file delivery</h1><form method="post" enctype="multipart/form-data"><select name="client_id" required>{% for c in clients %}<option value="{{c.id}}">{{c.name}}</option>{% endfor %}</select><select name="project_id"><option value="">No project</option>{% for p in projects %}<option value="{{p.id}}">{{p.title}}</option>{% endfor %}</select><input name="description" placeholder="Description"><input type="file" name="file" required><button class="btn">Upload and deliver</button></form><div class="tablewrap"><table><tr><th>Client</th><th>File</th><th>Description</th></tr>{% for f in files %}<tr><td>{{f.client}}</td><td>{{f.original}}</td><td>{{f.description}}</td></tr>{% endfor %}</table></div></section>""",
+    clients=rows("SELECT id,name FROM users WHERE role='client'"),projects=rows("SELECT id,title FROM projects"),
+    files=rows("SELECT f.*,u.name client FROM files f LEFT JOIN users u ON f.client_id=u.id ORDER BY f.id DESC"))
+
+@app.get("/files/<int:fid>")
+@require_login
+def file_download(fid):
+    f=rows("SELECT * FROM files WHERE id=?",(fid,))
+    if not f or (session.get("role")!="admin" and f[0]["client_id"]!=session["uid"]):
+        abort(404)
+    return send_from_directory(UPLOADS,f[0]["filename"],as_attachment=True,download_name=f[0]["original"])
+
+@app.route("/admin/settings",methods=["GET","POST"])
+@require_admin
+def admin_settings():
+    if request.method=="POST":
+        c=db()
+        for key in ("company_name","tagline","phone","email","whatsapp","address"):
+            c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(key,request.form.get(key,"")))
+        c.commit(); c.close(); flash("Company settings saved.","success")
+    settings={r["key"]:r["value"] for r in rows("SELECT * FROM settings")}
+    return page("Company settings", """<section class="narrow"><h1>Company settings</h1><form method="post">{% for key in keys %}<label>{{key.replace('_',' ').title()}}<input name="{{key}}" value="{{settings.get(key,'')}}"></label>{% endfor %}<button class="btn">Save settings</button></form></section>""",
+                keys=["company_name","tagline","phone","email","whatsapp","address"],settings=settings)
+
+@app.errorhandler(404)
+def not_found(error):
+    return page("Not found","<section><h1>Page not found</h1><a href='/'>Return home</a></section>"),404
+
+@app.errorhandler(403)
+def forbidden(error):
+    return page("Access denied","<section><h1>Access denied</h1><p>You do not have permission to view this page.</p></section>"),403
