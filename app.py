@@ -361,14 +361,37 @@ def update_project(pid):
 @app.route("/admin/quotes",methods=["GET","POST"])
 @require_admin
 def admin_quotes():
-    clients=rows("SELECT id,name FROM users WHERE role='client'")
-    if request.method=="POST":
-        f=request.form; c=db()
-        c.execute("INSERT INTO quotes(client_id,title,amount,status,notes) VALUES(?,?,?,?,?)",
-                  (f.get("client_id"),f.get("title"),float(f.get("amount",0)),f.get("status","Draft"),f.get("notes")))
-        c.commit(); c.close(); return redirect("/admin/quotes")
-    return page("Quotes", """<section><h1>Quotations</h1><form method="post"><select name="client_id" required>{% for c in clients %}<option value="{{c.id}}">{{c.name}}</option>{% endfor %}</select><input name="title" placeholder="Quote title" required><input name="amount" type="number" min="0" step=".01" placeholder="Amount KSh" required><select name="status"><option>Draft</option><option>Sent</option><option>Accepted</option><option>Declined</option></select><input name="notes" placeholder="Notes"><button class="btn">Create quote</button></form><div class="tablewrap"><table><tr><th>Client</th><th>Title</th><th>Amount KSh</th><th>Status</th></tr>{% for r in data %}<tr><td>{{r.client}}</td><td>{{r.title}}</td><td>{{'{:,.2f}'.format(r.amount)}}</td><td>{{r.status}}</td></tr>{% endfor %}</table></div></section>""",
-    clients=clients,data=rows("SELECT q.*,u.name client FROM quotes q LEFT JOIN users u ON q.client_id=u.id ORDER BY q.id DESC"))
+    clients = rows("SELECT id,name FROM users WHERE role='client' ORDER BY name")
+    if request.method == "POST":
+        f = request.form
+        c = db()
+        c.execute(
+            "INSERT INTO quotes(client_id,title,amount,currency,reference,client_name,status,notes) VALUES(?,?,?,?,?,?,?,?)",
+            (f.get("client_id") or None, f.get("title"), float(f.get("amount", 0)),
+             f.get("currency", "USD"), f.get("reference") or None,
+             f.get("client_name") or None, f.get("status", "Draft"), f.get("notes"))
+        )
+        c.commit()
+        c.close()
+        flash("Quotation created.", "success")
+        return redirect("/admin/quotes")
+    data = rows("""SELECT q.*, COALESCE(u.name, q.client_name, 'Unassigned') AS client
+                   FROM quotes q LEFT JOIN users u ON q.client_id=u.id ORDER BY q.id DESC""")
+    return page("Quotes", """<section><h1>Quotations</h1>
+    <p>Create quotations in USD, KES, ZWL or EUR. A client portal account can be linked later if needed.</p>
+    <form method="post">
+    <select name="client_id"><option value="">No portal account linked yet</option>{% for c in clients %}<option value="{{c.id}}">{{c.name}}</option>{% endfor %}</select>
+    <input name="client_name" placeholder="Customer / organisation name">
+    <input name="reference" placeholder="Quotation reference (optional)">
+    <input name="title" placeholder="Quote title" required>
+    <div class="grid quote-form-grid"><select name="currency"><option>USD</option><option>KES</option><option>ZWL</option><option>EUR</option></select><input name="amount" type="number" min="0" step=".01" placeholder="Amount" required></div>
+    <select name="status"><option>Draft</option><option>Sent</option><option>Accepted</option><option>Declined</option></select>
+    <textarea name="notes" rows="4" placeholder="Scope, deliverables, payment milestones and conditions"></textarea>
+    <button class="btn">Create quote</button></form>
+    <div class="tablewrap"><table><tr><th>Reference</th><th>Client</th><th>Title</th><th>Amount</th><th>Status</th><th>View</th></tr>
+    {% for r in data %}<tr><td>{{r.reference or '—'}}</td><td>{{r.client}}</td><td>{{r.title}}</td><td>{{r.currency or 'KES'}} {{'{:,.2f}'.format(r.amount)}}</td><td>{{r.status}}</td><td>{% if r.reference == 'KETN/SDA/2026/001' %}<a class="text-link" href="/quotation/sda-phase-one">Open ↗</a>{% else %}—{% endif %}</td></tr>{% else %}<tr><td colspan="6">No quotations yet.</td></tr>{% endfor %}</table></div></section>""",
+    clients=clients, data=data)
+
 
 @app.route("/admin/invoices",methods=["GET","POST"])
 @require_admin
