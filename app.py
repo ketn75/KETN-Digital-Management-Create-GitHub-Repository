@@ -55,11 +55,20 @@ def init_db():
     CREATE TABLE IF NOT EXISTS portfolio(id INTEGER PRIMARY KEY, title TEXT NOT NULL, category TEXT, description TEXT, image TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS inquiries(id INTEGER PRIMARY KEY, name TEXT, email TEXT, phone TEXT, service TEXT, message TEXT, status TEXT DEFAULT 'New', created TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, client_id INTEGER, title TEXT NOT NULL, service TEXT, description TEXT, status TEXT DEFAULT 'Planning', progress INTEGER DEFAULT 0, due_date TEXT);
-    CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY, client_id INTEGER, title TEXT, amount REAL DEFAULT 0, status TEXT DEFAULT 'Draft', notes TEXT);
+    CREATE TABLE IF NOT EXISTS quotes(id INTEGER PRIMARY KEY, client_id INTEGER, title TEXT, amount REAL DEFAULT 0, currency TEXT DEFAULT 'KES', reference TEXT, client_name TEXT, status TEXT DEFAULT 'Draft', notes TEXT);
     CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY, client_id INTEGER, title TEXT, amount REAL DEFAULT 0, status TEXT DEFAULT 'Unpaid', due_date TEXT, notes TEXT);
     CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, client_id INTEGER, project_id INTEGER, filename TEXT, original TEXT, description TEXT);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     """)
+    # Backward-compatible quote-field migrations for the existing live database.
+    quote_columns = {row["name"] for row in c.execute("PRAGMA table_info(quotes)").fetchall()}
+    if "currency" not in quote_columns:
+        c.execute("ALTER TABLE quotes ADD COLUMN currency TEXT DEFAULT 'KES'")
+    if "reference" not in quote_columns:
+        c.execute("ALTER TABLE quotes ADD COLUMN reference TEXT")
+    if "client_name" not in quote_columns:
+        c.execute("ALTER TABLE quotes ADD COLUMN client_name TEXT")
+
     if not c.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
         admin_password = os.environ.get("ADMIN_INITIAL_PASSWORD", "").strip()
         if admin_password:
@@ -76,6 +85,78 @@ def init_db():
             ("IT Solutions","Technology","Technical support and digital consulting",2000),
             ("Video & Multimedia","Media","Promotional videos and motion graphics",5000)]
         c.executemany("INSERT INTO services(name,category,description,price) VALUES(?,?,?,?)", services)
+    # Seed the uploaded SDA quotation once as a draft in the admin quotation register.
+    sda_reference = "KETN/SDA/2026/001"
+    sda_title = "SDA Adventure Hub – Phase One Digital Management System"
+    if not c.execute("SELECT 1 FROM quotes WHERE reference=? OR title=?", (sda_reference, sda_title)).fetchone():
+        sda_user = c.execute(
+            "SELECT id FROM users WHERE role='client' AND (lower(name) LIKE '%sda%' OR lower(email) LIKE '%sda%') ORDER BY id LIMIT 1"
+        ).fetchone()
+        sda_notes = """Prepared for: Seventh-day Adventist (SDA) – Zimbabwe
+Quotation reference: KETN/SDA/2026/001
+Date: 15 December 2026
+Currency: United States Dollars (USD)
+
+PURPOSE
+Limited, practical first phase of the SDA Adventure Hub digital management system. It provides a usable foundation for administration, member records, programme activity tracking and event coordination while keeping the initial investment controlled. This is not a quotation for the complete national digital transformation platform; further modules can be scoped and priced separately after SDA has used Phase One.
+
+PHASE ONE SCOPE
+User accounts and access: secure login and password management; role-based access for National, Conference, District and Club administrators, plus authorised teachers or programme staff; basic access boundaries based on each user's assigned organisational level.
+Organisation administration: create and maintain the agreed national, conference, district and club structure; create, update, deactivate and manage staff accounts within authorised permissions; basic administrative directory.
+Member registration: register and maintain Adventurer and Pathfinder records; capture agreed basic details, class/programme information, parent or guardian contacts and consent fields where applicable; search and view member records according to permissions.
+Programme activity tracking: record activities and progress against agreed starter requirement lists; add activity notes and evidence references; basic review workflow to approve submissions or return them for changes with feedback.
+Events and basic reports: create and manage events with date, venue, description and organisational scope; basic dashboard totals and summaries for members, organisational units, activities and events.
+Deployment and handover: configure one production deployment on hosting and database accounts owned by SDA; configure the agreed production database and baseline application security; configure backups where supported by the selected provider plan; deliver source code, deployment notes, administrator guide and technical handover guide; one remote administrator/IT training and handover session.
+
+PRICE SCHEDULE (USD)
+Requirements confirmation and solution planning: $5,000.00
+Core application and access controls: $14,000.00
+Organisation administration and member registration: $12,000.00
+Programme activity tracking: $10,000.00
+Events and basic reporting: $7,000.00
+Database, deployment and baseline security: $7,000.00
+Testing, documentation, training and handover: $6,000.00
+Project coordination and delivery contingency: $4,000.00
+TOTAL PHASE ONE PRICE: $65,000.00
+
+EXCLUSIONS
+Full national-scale enterprise platform with every proposed module or advanced workflow; native Android/iOS applications; SMS, WhatsApp, email campaign or paid notification services and message charges; online payments, accounting, payroll, procurement or inventory management; third-party government, church, school or payment-system integrations; advanced analytics, customised national statistical reporting or business intelligence; large-scale historical data cleansing or migration beyond an agreed starter import; large-scale secure document/evidence storage, video hosting or unlimited uploads; independent penetration testing or formal security certification unless separately commissioned; domain, hosting, managed database, paid security subscriptions, email services and other third-party recurring charges; travel, accommodation, hardware, connectivity and applicable taxes or duties.
+
+INFRASTRUCTURE AND RECURRING COSTS (INDICATIVE, PAID DIRECTLY BY SDA)
+Domain: $12–$25 per year.
+Application hosting: approximately $25 per month.
+Managed PostgreSQL database: approximately $19 per month for starter 1 GB tier.
+Backup/storage allowance: approximately $10–$30 per month.
+Basic DNS, SSL and baseline DDoS protection: free tier may be sufficient initially.
+These are indicative planning allowances, not supplier quotations or guaranteed prices. Actual costs depend on provider, traffic, storage, backup retention, capacity and taxes. They are separate from the USD 65,000 implementation price.
+
+DELIVERY AND PAYMENT MILESTONES
+Estimated delivery: approximately 16–20 weeks from contract signing, commencement payment, requirements confirmation and receipt of required SDA content and decisions. The detailed schedule will be confirmed at requirements sign-off.
+30% – Contract signing and project commencement: $19,500.00
+30% – Approval of core application and administration modules: $19,500.00
+30% – User acceptance testing and deployment readiness: $19,500.00
+10% – Final handover, documentation and training: $6,500.00
+
+TESTING, ACCEPTANCE AND WARRANTY
+KETN Management will demonstrate the agreed Phase One functions in a test environment. SDA will nominate representatives to review the system against a jointly agreed acceptance checklist. Correction of reproducible defects in the delivered scope is included for 30 days after formal acceptance. New features, changed workflows, integrations and enhancements are not defects and will be quoted separately. SDA will appoint a system owner and IT administrator to oversee accounts, provider billing, user administration and routine operations after handover.
+
+OWNERSHIP AND HANDOVER
+Upon full payment, KETN Management will deliver the agreed source code, database schema and project documentation and transfer the project intellectual-property rights created specifically for this engagement, subject to the final signed agreement. Third-party and open-source components remain subject to their own licences and terms. The domain, hosting and database accounts will be registered in SDA's name. KETN Management will receive only the access needed to perform the contracted work. Optional post-handover maintenance and support can be arranged under a separate agreement.
+
+CONDITIONS
+Quotation validity: 30 calendar days from 15 December 2026. All amounts are in USD. Applicable taxes, duties and bank charges are excluded unless stated otherwise. Work begins after written acceptance, contract signing and receipt of the commencement payment. SDA will provide timely access to decision-makers, approved programme content, organisational structure, policies and any authorised data for migration. The final feature list and acceptance checklist will be signed off before the main build begins. Scope, schedule or third-party cost changes require written approval.
+
+APPROVAL
+Acceptance confirms agreement to proceed with the Phase One scope and commercial conditions, subject to a formal development agreement.
+For KETN Management: Name / Signature / Date.
+For SDA Zimbabwe: Name / Signature / Date.
+"""
+        c.execute(
+            "INSERT INTO quotes(client_id,title,amount,currency,reference,client_name,status,notes) VALUES(?,?,?,?,?,?,?,?)",
+            (sda_user["id"] if sda_user else None, sda_title, 65000.00, "USD", sda_reference,
+             "Seventh-day Adventist (SDA) – Zimbabwe", "Draft", sda_notes)
+        )
+
     c.execute("INSERT OR IGNORE INTO settings VALUES('company_name','KETN DIGITAL MANAGEMENT')")
     c.execute("INSERT OR IGNORE INTO settings VALUES('tagline','Creative. Digital. Intelligent.')")
     c.commit()
