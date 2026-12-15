@@ -17,8 +17,11 @@ app.config.update(MAX_CONTENT_LENGTH=20*1024*1024, SESSION_COOKIE_HTTPONLY=True,
 ALLOWED = {"png", "jpg", "jpeg", "webp", "gif", "pdf", "doc", "docx", "zip", "mp4"}
 
 def db():
-    c = sqlite3.connect(DB)
+    # Allow concurrent requests to wait briefly for SQLite's single-writer lock
+    # instead of failing immediately with "database is locked".
+    c = sqlite3.connect(DB, timeout=30)
     c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=30000")
     c.execute("PRAGMA foreign_keys=ON")
     return c
 
@@ -43,6 +46,9 @@ def password_check(value, stored):
 
 def init_db():
     c = db()
+    # WAL improves reader/writer coexistence for the live multi-threaded service.
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
     c.executescript("""
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'client', created TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS services(id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT, description TEXT, price REAL DEFAULT 0, active INTEGER DEFAULT 1);
@@ -156,19 +162,33 @@ def contact():
 @app.route("/register", methods=["GET","POST"])
 def register():
     if request.method == "POST":
-        f=request.form; pw=f.get("password","")
-        if len(pw)<10:
+        f = request.form
+        pw = f.get("password", "")
+        if len(pw) < 10:
             flash("Use a password with at least 10 characters.", "error")
         else:
+            c = None
             try:
-                c=db()
-                c.execute("INSERT INTO users(name,email,password,role) VALUES(?,?,?,'client')",
-                          (f.get("name","").strip(),f.get("email","").strip().lower(),password_hash(pw)))
-                c.commit(); c.close()
+                c = db()
+                c.execute(
+                    "INSERT INTO users(name,email,password,role) VALUES(?,?,?,'client')",
+                    (f.get("name", "").strip(), f.get("email", "").strip().lower(), password_hash(pw))
+                )
+                c.commit()
                 flash("Account created. Please sign in.", "success")
                 return redirect("/login")
             except sqlite3.IntegrityError:
+                if c:
+                    c.rollback()
                 flash("That email address is already registered.", "error")
+            except sqlite3.OperationalError:
+                if c:
+                    c.rollback()
+                app.logger.exception("Client registration failed because the database was busy")
+                flash("The registration service is temporarily busy. Please try again.", "error")
+            finally:
+                if c:
+                    c.close()
     return page("Create account", """<section class="narrow"><h1>Create your client account</h1><form method="post"><label>Full name<input name="name" required></label><label>Email<input name="email" type="email" required></label><label>Password<input name="password" type="password" minlength="10" required></label><button class="btn">Create account</button></form></section>""")
 
 @app.route("/login", methods=["GET","POST"])
